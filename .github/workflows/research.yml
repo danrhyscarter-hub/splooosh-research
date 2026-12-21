@@ -1,0 +1,225 @@
+name: Splooosh Research Updater
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 11,19 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: splooosh-research
+  cancel-in-progress: false
+jobs:
+  update-research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Download and validate public NFL statistics
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          """Splooosh weekly public NFL research compiler.
+          No league identifiers, scores, secrets, website code, or play-by-play.
+          Sources: nflverse data (CC BY 4.0; PFR snaps, Lee Sharpe schedules),
+          DynastyProcess/ffverse player ID mappings. Derived research arrays only.
+          """
+          import argparse, collections, csv, datetime as dt, gzip, hashlib, io, json, math, os, pathlib, statistics, time, urllib.request, zipfile
+          from zoneinfo import ZoneInfo
+          POS = ("QB", "RB", "WR", "TE")
+          ALIAS = dict(JAC="JAX", WAS="WSH", LA="LAR", LVR="LV", OAK="LV", SD="LAC", KAN="KC", NWE="NE", NOR="NO", SFO="SF", TAM="TB", GNB="GB")
+          TEAMS = set("ARI ATL BAL BUF CAR CHI CIN CLE DAL DEN DET GB HOU IND JAX KC LAC LAR LV MIA MIN NE NO NYG NYJ PHI PIT SEA SF TB TEN WSH".split())
+          BASE = "https://github.com/nflverse/nflverse-data/releases/download/"
+          SOURCES = {
+              "stats": "nflverse player weekly statistics",
+              "snaps": "nflverse / Pro Football Reference snap counts",
+              "schedule": "nflverse / Lee Sharpe NFL schedule",
+              "ids": "DynastyProcess / ffverse player identifier mapping",
+          }
+          ATTRIBUTION = {
+              "nflverse": "https://github.com/nflverse/nflverse-data",
+              "license": "https://creativecommons.org/licenses/by/4.0/",
+              "snap_provider": "https://www.pro-football-reference.com/",
+              "schedule_provider": "https://github.com/nflverse/nfldata",
+              "id_mapping": "https://github.com/dynastyprocess/data",
+          }
+          LIMIT = 45_000_000
+          def alias(t): return ALIAS.get(t, t)
+          def num(v):
+              try:
+                  x = float(v)
+                  return x if math.isfinite(x) else None
+              except (TypeError, ValueError): return None
+          def integer(v):
+              x = num(v)
+              return int(x) if x is not None and x.is_integer() else None
+          def rounded(x): return round(float(x), 4)
+          def avg(x): return statistics.mean(x) if x else 0
+          def urls(season):
+              return dict(stats=BASE+f"stats_player/stats_player_week_{season}.csv.gz",
+                          snaps=BASE+f"snap_counts/snap_counts_{season}.csv.gz",
+                          schedule=BASE+"schedules/games.csv",
+                          ids="https://raw.githubusercontent.com/dynastyprocess/data/master/files/db_playerids.csv")
+          def download(url):
+              last=None
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent":"SploooshResearch/1.0 (public weekly derived stats)"}), timeout=45) as response:
+                          data=response.read(LIMIT+1)
+                      if len(data)>LIMIT: raise ValueError("download exceeds size limit")
+                      if url.endswith(".gz"):
+                          with gzip.GzipFile(fileobj=io.BytesIO(data)) as f: data=f.read(LIMIT+1)
+                      if len(data)>LIMIT: raise ValueError("decoded CSV exceeds size limit")
+                      return data
+                  except (OSError, ValueError) as e:
+                      last=e
+                      if i<2:time.sleep(3*(i+1))
+              raise RuntimeError(f"Unable to retrieve {url}: {last}")
+          def read_rows(data, required, label):
+              try:
+                  stream=io.StringIO(data.decode("utf-8-sig"), newline="")
+                  r=csv.DictReader(stream)
+                  if not set(required).issubset(r.fieldnames or ()): raise ValueError(f"Schema changed: {label}; expected {required}, got {r.fieldnames}")
+                  yield from r
+              except UnicodeError as e: raise ValueError(f"Invalid CSV: {label}") from e
+          def inputs(season, archive=None):
+              if archive:
+                  files=dict(stats="player_stats.csv",snaps="snap_counts.csv",schedule="schedules.csv",ids="player_ids.csv")
+                  with zipfile.ZipFile(archive) as z:return {k:z.read(v) for k,v in files.items()}
+              return {k:download(u) for k,u in urls(season).items()}
+          def build(season, raw, now=None):
+              now=now or dt.datetime.now(dt.timezone.utc)
+              if now.tzinfo is None: raise ValueError("timezone required")
+              required=dict(stats=("player_id","position","season","week","season_type","game_id","team","opponent_team","attempts","carries","targets","fantasy_points_ppr"),
+                            snaps=("game_id","season","week","game_type","pfr_player_id","team","offense_pct"),
+                            schedule=("game_id","season","week","game_type","gameday","gametime","away_team","home_team","away_score","home_score"),
+                            ids=("gsis_id","sleeper_id","pfr_id"))
+              sched=collections.defaultdict(dict); opponents={}; after={}; fixture_ids=set()
+              for r in read_rows(raw["schedule"],required["schedule"],"schedule"):
+                  if integer(r["season"])!=season or r["game_type"]!="REG":continue
+                  w=integer(r["week"]); a,b=alias(r["away_team"]),alias(r["home_team"]); gid=r["game_id"]
+                  if not w or not 1<=w<=18 or a not in TEAMS or b not in TEAMS or a==b or not gid or gid in fixture_ids:raise ValueError("Invalid NFL regular-season schedule row")
+                  fixture_ids.add(gid)
+                  m=opponents.setdefault(str(w),{})
+                  if a in m or b in m:raise ValueError("NFL team scheduled twice within week")
+                  m.update({a:b,b:a})
+                  start=dt.datetime.fromisoformat(r["gameday"]+"T"+(r["gametime"] if r["gametime"] and ":" in r["gametime"] else "23:59")).replace(tzinfo=ZoneInfo("America/New_York"))
+                  after[str(w)]=max(after.get(str(w),0),int((start+dt.timedelta(hours=8)).timestamp()*1000))
+                  sched[w][gid]=(a,b,num(r["away_score"]),num(r["home_score"]))
+              if set(sched)!=set(range(1,19)) or len(fixture_ids)<270 or len(fixture_ids)>272 or any(not 10<=len(g)<=16 for g in sched.values()):raise ValueError("Season schedule incomplete or schema changed")
+              # Same public identifier join used in the previous research build. Ambiguous GSIS links are excluded.
+              mapping=collections.defaultdict(set)
+              for r in read_rows(raw["ids"],required["ids"],"player IDs"):
+                  sid=integer(r["sleeper_id"]); gsis=r["gsis_id"].strip(); pfr=r["pfr_id"].strip()
+                  if gsis and sid and sid>0:
+                      mapping[gsis].add((str(sid),pfr))
+              if len(mapping)<3000:raise ValueError("Incomplete identifier mapping")
+              idmap={}
+              for gid,values in mapping.items():
+                  unique={v[0] for v in values}
+                  if len(unique)==1:
+                      pfr={v[1] for v in values if v[1] and v[1] not in ("NA","NaN","nan")}
+                      idmap[gid]=(next(iter(unique)),next(iter(pfr)) if len(pfr)==1 else "")
+              # Collect stats/snap coverage by scheduled game + team; no partially completed week gets published.
+              stats=collections.defaultdict(list); stats_coverage=collections.defaultdict(set)
+              defense_raw=collections.defaultdict(float); stat_rows=set()
+              for r in read_rows(raw["stats"],required["stats"],"weekly stats"):
+                  if integer(r["season"])!=season or r["season_type"]!="REG" or r["position"] not in POS:continue
+                  w=integer(r["week"]); gid=r["game_id"]; t,o=alias(r["team"]),alias(r["opponent_team"])
+                  game=sched.get(w,{}).get(gid)
+                  if not game or {t,o}!=set(game[:2]):raise ValueError("Player stats disagree with schedule")
+                  p=r["position"]; ident=r["player_id"]; x=tuple(num(r[k]) for k in ("attempts","carries","targets","fantasy_points_ppr"))
+                  if not ident or any(v is None for v in x) or any(v<0 for v in x[:3]):raise ValueError("Invalid player stat row")
+                  key=(gid,ident)
+                  if key in stat_rows:raise ValueError("Duplicate player game row")
+                  stat_rows.add(key); stats_coverage[(w,gid,t)].add(ident)
+                  defense_raw[(w,o,p)]+=x[3]
+                  if ident in idmap:
+                      sid,pfr=idmap[ident];stats[w].append((sid,pfr,p,t,*x,gid))
+              snaps={}; snap_coverage=collections.defaultdict(set)
+              for r in read_rows(raw["snaps"],required["snaps"],"snap counts"):
+                  if integer(r["season"])!=season or r["game_type"]!="REG":continue
+                  w=integer(r["week"]);gid=r["game_id"];t=alias(r["team"]); pid=r["pfr_player_id"]
+                  if gid not in sched.get(w,{}) or t not in sched[w][gid][:2]:raise ValueError("Snap counts disagree with schedule")
+                  v=num(r["offense_pct"])
+                  if v is None:continue
+                  if not 0<=v<=1:raise ValueError("Snap share not a fraction; schema changed")
+                  key=(gid,pid);snaps[key]=max(v,snaps.get(key,0))
+                  if pid and v>0:snap_coverage[(w,gid,t)].add(pid)
+              complete=0; blocked=None
+              for w,games in sorted(sched.items()):
+                  if int(now.timestamp()*1000)<after[str(w)]:blocked=f"Week {w}: waiting until last scheduled kickoff + 8 hours";break
+                  if any(any(v is None for v in row[2:]) for row in games.values()):blocked=f"Week {w}: NFL finals pending";break
+                  missing_stats=[];missing_snaps=[]
+                  for gid,(a,b,*_) in games.items():
+                      for t in (a,b):
+                          if len(stats_coverage[(w,gid,t)])<6: missing_stats.append(f"{gid} {t}")
+                          if len(snap_coverage[(w,gid,t)])<11: missing_snaps.append(f"{gid} {t}")
+                  if missing_stats or missing_snaps:
+                      blocked=f"Week {w}: waiting for {len(missing_stats)} stat and {len(missing_snaps)} snap game/team records";break
+                  complete=w
+              if complete==0:raise ValueError(f"No fully verified completed NFL weeks: {blocked}")
+              history=collections.defaultdict(list); snapshots={}
+              for w in range(1,complete+1):
+                  for sid,pfr,p,t,attempts,carries,targets,ppr,gid in stats[w]:
+                      history[sid].append((w,p,t,snaps.get((gid,pfr)) if pfr else None,attempts,carries,targets,ppr))
+                  players={}
+                  for sid,items in history.items():
+                      items.sort(key=lambda x:x[0])
+                      last3=items[-3:]; last6=items[-6:]
+                      share=[r[3] for r in last3 if r[3] is not None]
+                      last=items[-1]
+                      players[sid]=[last[1],last[2],rounded(avg(share)),rounded(avg([r[4] for r in last3])),rounded(avg([r[5] for r in last3])),rounded(avg([r[6] for r in last3])),last[0],int(bool(share)),rounded(avg([r[7] for r in last3])),rounded(avg([r[7] for r in last6]))]
+                  # Match the original training feature: prior 8 weeks, positional score allowed, league-centered, shrunk.
+                  allowed=collections.defaultdict(list); league=collections.defaultdict(list)
+                  for (gw,t,p),val in sorted(defense_raw.items()):
+                      if w-8<gw<=w:
+                          allowed[(t,p)].append(val);league[p].append(val)
+                  defence={t:{p:rounded((avg(allowed[(t,p)])-avg(league[p]))*len(allowed[(t,p)])/(len(allowed[(t,p)])+4)) if allowed[(t,p)] else 0 for p in POS} for t in sorted(TEAMS)}
+                  if len(players)<150 or len(players)>3000:raise ValueError(f"Unreasonable player coverage through Week {w}: {len(players)}")
+                  # Exact cutoff snapshot. No post-cutoff players or opponent production enters this snapshot.
+                  snapshots[str(w)]={"through":w,"players":players,"defense":defence,"games":sum(len(sched[k]) for k in range(1,w+1))}
+              return {"schema":1,"season":season,"checkedAt":now.isoformat(),"through":complete,"pending":blocked,"opponents":opponents,"completedAfter":after,"snapshots":snapshots,"attribution":ATTRIBUTION,"sources":urls(season),"sha256":{k:hashlib.sha256(v).hexdigest() for k,v in raw.items()}}
+          def publish(data,path):
+              path=pathlib.Path(path)
+              if path.exists():
+                  old=json.loads(path.read_text())
+                  if old.get("season",0)>data["season"]:raise ValueError("Refusing older season")
+                  if old.get("season")==data["season"]:
+                      if old.get("through",0)>data["through"]:raise ValueError("Refusing to replace good feed with older/incomplete upstream data")
+                      o=old.get("snapshots",{}).get(str(old["through"]),{});n=data["snapshots"].get(str(old["through"]),{})
+                      if len(n.get("players",{}))<.95*len(o.get("players",{})):raise ValueError("Refusing a material player-coverage regression")
+              txt=json.dumps(data,separators=(",",":"),sort_keys=True,allow_nan=False)+"\n"
+              tmp=path.with_suffix(".tmp")
+              tmp.write_text(txt);os.replace(tmp,path)
+          def main():
+              p=argparse.ArgumentParser();p.add_argument("--season",type=int,default=None);p.add_argument("--archive");p.add_argument("--out",default="research.json");p.add_argument("--now")
+              args=p.parse_args()
+              now=dt.datetime.fromisoformat(args.now) if args.now else dt.datetime.now(dt.timezone.utc)
+              season=args.season or (now.year if now.month>=9 else now.year-1)
+              # Offseason: keep the last published JSON; avoid wasteful identical upstream downloads.
+              if not args.archive and 3<=now.month<=8:
+                  print("Offseason: last verified research remains published.");return
+              data=build(season,inputs(season,args.archive),now);publish(data,args.out)
+              print(f"Published season {season}, completed through Week {data['through']}, {len(data['snapshots'][str(data['through'])]['players'])} player roles, {len(data['snapshots'])} historical cutoffs.")
+              print(data["pending"] or "Season complete")
+          if __name__=="__main__": main()
+          PYCODE
+      - name: Publish verified research if changed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f research.json ]; then
+            echo 'No completed season data to publish.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- research.json
+          if git diff --cached --quiet; then
+            echo 'Nothing changed.'
+          else
+            git commit -m 'Refresh verified NFL research'
+            git push
+          fi
